@@ -7,8 +7,8 @@ edition = "2021"
 
 [dependencies]
 clap = { version = "4.0", features = ["derive"] }
-intel-tee-quote-verification-rs = "0.4.0"
-intel-tee-quote-verification-sys = "0.3.0"
+intel-tee-quote-verification-rs = { version = "0.4.1", path = "../../QuoteVerification/dcap_quoteverify/sgx-dcap-quoteverify-rs" }
+intel-tee-quote-verification-sys = { version = "0.3.1", path = "../../QuoteVerification/dcap_quoteverify/sgx-dcap-quoteverify-sys" }
 
 [features]
 TD_ENV = []

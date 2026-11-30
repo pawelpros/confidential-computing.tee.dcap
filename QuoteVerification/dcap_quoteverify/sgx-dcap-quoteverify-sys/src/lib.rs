@@ -42,7 +42,8 @@
 //! https://download.01.org/intel-sgx/latest/linux-latest/docs/Intel_SGX_SW_Installation_Guide_for_Linux.pdf)
 //! to install above dependencies.*
 //!
-//! *Note that you need to install **libsgx-dcap-quote-verify-dev** and **clang** for this package.*
+//! Normal builds use packaged bindings. Clang and the native development
+//! headers are needed only when maintainers regenerate those bindings.
 
 #![allow(non_upper_case_globals)]
 #![allow(non_camel_case_types)]

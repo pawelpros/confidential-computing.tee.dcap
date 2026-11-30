@@ -11,4 +11,4 @@ homepage = "https://github.com/intel/confidential-computing.tee.dcap"
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 [dependencies]
-intel-tee-quote-verification-sys = "0.3.1"
+intel-tee-quote-verification-sys = { version = "0.3.1", path = "../sgx-dcap-quoteverify-sys" }

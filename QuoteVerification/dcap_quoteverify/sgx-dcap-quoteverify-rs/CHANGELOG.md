@@ -2,6 +2,17 @@
 
 All notable changes to `intel-tee-quote-verification-rs` are documented here.
 
+## [Unreleased]
+
+### Added
+- Add `verify_quote`, `VerificationReport`, and `SupplementalData` as a safe high-level QVL API that owns supplemental
+  storage and hides the native descriptor.
+
+### Changed
+- Validate all Rust buffer lengths before converting them to native `u32` lengths.
+- Free native collateral through an RAII guard on every return path.
+- Reject mismatched supplemental pointer/size arguments in the legacy SGX and TDX verification wrappers.
+
 ## [0.4.1] - DCAP 1.27
 
 ### Changed

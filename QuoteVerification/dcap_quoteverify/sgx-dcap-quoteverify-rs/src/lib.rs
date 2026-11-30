@@ -45,7 +45,7 @@ use std::marker::PhantomData;
 use std::mem;
 use std::ops::Deref;
 use std::os::raw::c_char;
-use std::ptr;
+use std::ptr::{self, NonNull};
 use std::slice;
 
 use intel_tee_quote_verification_sys as qvl_sys;
@@ -155,6 +155,39 @@ impl<'a> From<&'a QuoteCollateral> for PhantomCollateral<'a> {
     }
 }
 
+fn checked_u32_len(len: usize) -> Result<u32, quote3_error_t> {
+    len.try_into()
+        .map_err(|_| quote3_error_t::SGX_QL_ERROR_INVALID_PARAMETER)
+}
+
+fn phantom_collateral(
+    collateral: &QuoteCollateral,
+) -> Result<PhantomCollateral<'_>, quote3_error_t> {
+    checked_u32_len(collateral.pck_crl_issuer_chain.len())?;
+    checked_u32_len(collateral.root_ca_crl.len())?;
+    checked_u32_len(collateral.pck_crl.len())?;
+    checked_u32_len(collateral.tcb_info_issuer_chain.len())?;
+    checked_u32_len(collateral.tcb_info.len())?;
+    checked_u32_len(collateral.qe_identity_issuer_chain.len())?;
+    checked_u32_len(collateral.qe_identity.len())?;
+    Ok(PhantomCollateral::from(collateral))
+}
+
+fn validate_supplemental_buffer(
+    supplemental_data_size: u32,
+    supplemental_data: Option<&sgx_ql_qv_supplemental_t>,
+) -> Result<(), quote3_error_t> {
+    match supplemental_data {
+        None if supplemental_data_size == 0 => Ok(()),
+        Some(_)
+            if supplemental_data_size as usize <= mem::size_of::<sgx_ql_qv_supplemental_t>() =>
+        {
+            Ok(())
+        }
+        _ => Err(quote3_error_t::SGX_QL_ERROR_INVALID_PARAMETER),
+    }
+}
+
 impl<'a> Deref for PhantomCollateral<'a> {
     type Target = sgx_ql_qve_collateral_t;
 
@@ -261,10 +294,12 @@ pub fn sgx_qv_verify_quote(
     supplemental_data_size: u32,
     supplemental_data: Option<&mut sgx_ql_qv_supplemental_t>,
 ) -> Result<(u32, sgx_ql_qv_result_t), quote3_error_t> {
+    validate_supplemental_buffer(supplemental_data_size, supplemental_data.as_deref())?;
+    let quote_size = checked_u32_len(quote.len())?;
     let mut collateral_expiration_status = 1u32;
     let mut quote_verification_result = sgx_ql_qv_result_t::SGX_QL_QV_RESULT_UNSPECIFIED;
 
-    let quote_collateral = quote_collateral.map(PhantomCollateral::from);
+    let quote_collateral = quote_collateral.map(phantom_collateral).transpose()?;
     let p_quote_collateral = quote_collateral.as_deref().map_or(ptr::null(), |p| p);
     let p_qve_report_info = qve_report_info.map_or(ptr::null_mut(), |p| p);
     let p_supplemental_data = supplemental_data.map_or(ptr::null_mut(), |p| p);
@@ -272,7 +307,7 @@ pub fn sgx_qv_verify_quote(
     match unsafe {
         qvl_sys::sgx_qv_verify_quote(
             quote.as_ptr(),
-            quote.len() as u32,
+            quote_size,
             p_quote_collateral,
             expiration_check_date,
             &mut collateral_expiration_status,
@@ -352,10 +387,12 @@ pub fn tdx_qv_verify_quote(
     supplemental_data_size: u32,
     supplemental_data: Option<&mut sgx_ql_qv_supplemental_t>,
 ) -> Result<(u32, sgx_ql_qv_result_t), quote3_error_t> {
+    validate_supplemental_buffer(supplemental_data_size, supplemental_data.as_deref())?;
+    let quote_size = checked_u32_len(quote.len())?;
     let mut collateral_expiration_status = 1u32;
     let mut quote_verification_result = sgx_ql_qv_result_t::SGX_QL_QV_RESULT_UNSPECIFIED;
 
-    let quote_collateral = quote_collateral.map(PhantomCollateral::from);
+    let quote_collateral = quote_collateral.map(phantom_collateral).transpose()?;
     let p_quote_collateral = quote_collateral.as_deref().map_or(ptr::null(), |p| p);
     let p_qve_report_info = qve_report_info.map_or(ptr::null_mut(), |p| p);
     let p_supplemental_data = supplemental_data.map_or(ptr::null_mut(), |p| p);
@@ -363,7 +400,7 @@ pub fn tdx_qv_verify_quote(
     match unsafe {
         qvl_sys::tdx_qv_verify_quote(
             quote.as_ptr(),
-            quote.len() as u32,
+            quote_size,
             p_quote_collateral,
             expiration_check_date,
             &mut collateral_expiration_status,
@@ -426,24 +463,49 @@ pub fn sgx_qv_set_path(path_type: sgx_qv_path_type_t, path: &str) -> quote3_erro
 /// - *SGX_QL_ERROR_UNEXPECTED*
 ///
 pub fn tee_qv_get_collateral(quote: &[u8]) -> Result<QuoteCollateral, quote3_error_t> {
+    struct NativeCollateral(Option<NonNull<u8>>);
+
+    impl NativeCollateral {
+        fn free(mut self) -> quote3_error_t {
+            let ptr = self.0.take().expect("native collateral pointer").as_ptr();
+            unsafe { qvl_sys::tee_qv_free_collateral(ptr) }
+        }
+    }
+
+    impl Drop for NativeCollateral {
+        fn drop(&mut self) {
+            if let Some(ptr) = self.0.take() {
+                unsafe {
+                    qvl_sys::tee_qv_free_collateral(ptr.as_ptr());
+                }
+            }
+        }
+    }
+
+    let quote_size = checked_u32_len(quote.len())?;
     let mut buf = ptr::null_mut();
     let mut buf_len = 0u32;
 
     match unsafe {
-        qvl_sys::tee_qv_get_collateral(quote.as_ptr(), quote.len() as u32, &mut buf, &mut buf_len)
+        qvl_sys::tee_qv_get_collateral(quote.as_ptr(), quote_size, &mut buf, &mut buf_len)
     } {
         quote3_error_t::SGX_QL_SUCCESS => {
-            assert!(!buf.is_null());
-            assert!(buf_len > 0);
-            assert_eq!(
-                buf.align_offset(mem::align_of::<sgx_ql_qve_collateral_t>()),
-                0
-            );
+            let buf = NonNull::new(buf).ok_or(quote3_error_t::SGX_QL_ERROR_UNEXPECTED)?;
+            let native = NativeCollateral(Some(buf));
+            if buf_len < mem::size_of::<sgx_ql_qve_collateral_t>() as u32
+                || buf
+                    .as_ptr()
+                    .align_offset(mem::align_of::<sgx_ql_qve_collateral_t>())
+                    != 0
+            {
+                return Err(quote3_error_t::SGX_QL_ERROR_UNEXPECTED);
+            }
 
-            let collateral =
-                unsafe { QuoteCollateral::from_raw(&*(buf as *const sgx_ql_qve_collateral_t)) };
+            let collateral = unsafe {
+                QuoteCollateral::from_raw(&*buf.as_ptr().cast::<sgx_ql_qve_collateral_t>())
+            };
 
-            match unsafe { qvl_sys::tee_qv_free_collateral(buf) } {
+            match native.free() {
                 quote3_error_t::SGX_QL_SUCCESS => Ok(collateral),
                 error_code => Err(error_code),
             }
@@ -469,13 +531,14 @@ pub fn tee_qv_get_collateral(quote: &[u8]) -> Result<QuoteCollateral, quote3_err
 pub fn tee_get_supplemental_data_version_and_size(
     quote: &[u8],
 ) -> Result<(u32, u32), quote3_error_t> {
+    let quote_size = checked_u32_len(quote.len())?;
     let mut version = 0u32;
     let mut data_size = 0u32;
 
     match unsafe {
         qvl_sys::tee_get_supplemental_data_version_and_size(
             quote.as_ptr(),
-            quote.len() as u32,
+            quote_size,
             &mut version,
             &mut data_size,
         )
@@ -483,6 +546,214 @@ pub fn tee_get_supplemental_data_version_and_size(
         quote3_error_t::SGX_QL_SUCCESS => Ok((version, data_size)),
         error_code => Err(error_code),
     }
+}
+
+/// Result of a completed quote verification operation.
+///
+/// A successful operation does not necessarily mean that the quote should be
+/// accepted. Applications must evaluate [`Self::verification_result`] and
+/// [`Self::collateral_is_expired`] according to their attestation policy.
+#[derive(Debug)]
+pub struct VerificationReport {
+    verification_result: sgx_ql_qv_result_t,
+    collateral_is_expired: bool,
+    supplemental_data: SupplementalData,
+}
+
+impl VerificationReport {
+    pub fn verification_result(&self) -> VerificationStatus {
+        VerificationStatus::from(self.verification_result)
+    }
+
+    /// Access the native result code for advanced interoperability.
+    pub fn raw_verification_result(&self) -> sgx_ql_qv_result_t {
+        self.verification_result
+    }
+}
+
+/// Rust representation of a native quote-verification result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum VerificationStatus {
+    Ok,
+    ConfigNeeded,
+    OutOfDate,
+    OutOfDateConfigNeeded,
+    InvalidSignature,
+    Revoked,
+    Unspecified,
+    SoftwareHardeningNeeded,
+    ConfigAndSoftwareHardeningNeeded,
+    TdRelaunchAdvised,
+    TdRelaunchAdvisedConfigNeeded,
+    Unknown(u32),
+}
+
+impl From<sgx_ql_qv_result_t> for VerificationStatus {
+    fn from(result: sgx_ql_qv_result_t) -> Self {
+        match result {
+            sgx_ql_qv_result_t::SGX_QL_QV_RESULT_OK => Self::Ok,
+            sgx_ql_qv_result_t::SGX_QL_QV_RESULT_CONFIG_NEEDED => Self::ConfigNeeded,
+            sgx_ql_qv_result_t::SGX_QL_QV_RESULT_OUT_OF_DATE => Self::OutOfDate,
+            sgx_ql_qv_result_t::SGX_QL_QV_RESULT_OUT_OF_DATE_CONFIG_NEEDED => {
+                Self::OutOfDateConfigNeeded
+            }
+            sgx_ql_qv_result_t::SGX_QL_QV_RESULT_INVALID_SIGNATURE => Self::InvalidSignature,
+            sgx_ql_qv_result_t::SGX_QL_QV_RESULT_REVOKED => Self::Revoked,
+            sgx_ql_qv_result_t::SGX_QL_QV_RESULT_UNSPECIFIED => Self::Unspecified,
+            sgx_ql_qv_result_t::SGX_QL_QV_RESULT_SW_HARDENING_NEEDED => {
+                Self::SoftwareHardeningNeeded
+            }
+            sgx_ql_qv_result_t::SGX_QL_QV_RESULT_CONFIG_AND_SW_HARDENING_NEEDED => {
+                Self::ConfigAndSoftwareHardeningNeeded
+            }
+            sgx_ql_qv_result_t::SGX_QL_QV_RESULT_TD_RELAUNCH_ADVISED => Self::TdRelaunchAdvised,
+            sgx_ql_qv_result_t::SGX_QL_QV_RESULT_TD_RELAUNCH_ADVISED_CONFIG_NEEDED => {
+                Self::TdRelaunchAdvisedConfigNeeded
+            }
+            unknown => Self::Unknown(unknown.0),
+        }
+    }
+}
+
+/// Error returned by the high-level quote-verification API.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QuoteVerificationError(quote3_error_t);
+
+impl QuoteVerificationError {
+    pub fn code(self) -> u32 {
+        self.0 .0
+    }
+
+    /// Access the native error code for advanced interoperability.
+    pub fn as_raw(self) -> quote3_error_t {
+        self.0
+    }
+}
+
+impl std::fmt::Display for QuoteVerificationError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "quote verification failed with error code {:#06x}",
+            self.code()
+        )
+    }
+}
+
+impl std::error::Error for QuoteVerificationError {}
+
+impl From<quote3_error_t> for QuoteVerificationError {
+    fn from(error: quote3_error_t) -> Self {
+        Self(error)
+    }
+}
+
+impl VerificationReport {
+    pub fn collateral_is_expired(&self) -> bool {
+        self.collateral_is_expired
+    }
+
+    pub fn supplemental_data(&self) -> &SupplementalData {
+        &self.supplemental_data
+    }
+}
+
+/// Supplemental quote-verification data owned by Rust.
+pub struct SupplementalData {
+    inner: sgx_ql_qv_supplemental_t,
+    version: u32,
+}
+
+impl std::fmt::Debug for SupplementalData {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("SupplementalData")
+            .field("version", &self.version())
+            .field("major_version", &self.major_version())
+            .field("minor_version", &self.minor_version())
+            .field("advisory_ids", &self.advisory_ids())
+            .finish_non_exhaustive()
+    }
+}
+
+impl SupplementalData {
+    /// Combined native major/minor version reported for this data.
+    pub fn version(&self) -> u32 {
+        self.version
+    }
+
+    /// Major supplemental-data version.
+    pub fn major_version(&self) -> u16 {
+        unsafe { self.inner.__bindgen_anon_1.__bindgen_anon_1.major_version }
+    }
+
+    /// Minor supplemental-data version.
+    pub fn minor_version(&self) -> u16 {
+        unsafe { self.inner.__bindgen_anon_1.__bindgen_anon_1.minor_version }
+    }
+
+    /// Advisory identifiers as a bounded byte string, excluding the trailing NUL.
+    pub fn advisory_ids(&self) -> &[u8] {
+        let bytes = unsafe {
+            slice::from_raw_parts(
+                self.inner.sa_list.as_ptr().cast::<u8>(),
+                self.inner.sa_list.len(),
+            )
+        };
+        let len = bytes
+            .iter()
+            .position(|byte| *byte == 0)
+            .unwrap_or(bytes.len());
+        &bytes[..len]
+    }
+
+    /// Access the ABI type for advanced interoperability.
+    pub fn as_raw(&self) -> &sgx_ql_qv_supplemental_t {
+        &self.inner
+    }
+}
+
+/// Verify an SGX or TDX quote through the untrusted Quote Verification Library.
+///
+/// This is the preferred high-level entry point. Supplemental storage and its
+/// native descriptor are constructed internally, so callers cannot provide an
+/// invalid pointer/length pair.
+pub fn verify_quote(
+    quote: &[u8],
+    quote_collateral: Option<&QuoteCollateral>,
+    expiration_check_date: i64,
+) -> Result<VerificationReport, QuoteVerificationError> {
+    let (version, data_size) = tee_get_supplemental_data_version_and_size(quote)?;
+    if data_size as usize > mem::size_of::<sgx_ql_qv_supplemental_t>() {
+        return Err(quote3_error_t::SGX_QL_ERROR_INVALID_PARAMETER.into());
+    }
+
+    let mut supplemental_data = sgx_ql_qv_supplemental_t::default();
+    let mut descriptor = tee_supp_data_descriptor_t {
+        major_version: 0,
+        data_size,
+        p_data: (&mut supplemental_data as *mut sgx_ql_qv_supplemental_t).cast::<u8>(),
+    };
+
+    let (collateral_expiration_status, verification_result) = unsafe {
+        tee_verify_quote(
+            quote,
+            quote_collateral,
+            expiration_check_date,
+            None,
+            Some(&mut descriptor),
+        )
+    }?;
+
+    Ok(VerificationReport {
+        verification_result,
+        collateral_is_expired: collateral_expiration_status != 0,
+        supplemental_data: SupplementalData {
+            inner: supplemental_data,
+            version,
+        },
+    })
 }
 
 /// Perform quote verification for SGX and TDX.\
@@ -534,10 +805,11 @@ pub unsafe fn tee_verify_quote(
     qve_report_info: Option<&mut sgx_ql_qe_report_info_t>,
     supp_data_descriptor: Option<&mut tee_supp_data_descriptor_t>,
 ) -> Result<(u32, sgx_ql_qv_result_t), quote3_error_t> {
+    let quote_size = checked_u32_len(quote.len())?;
     let mut collateral_expiration_status = 1u32;
     let mut quote_verification_result = sgx_ql_qv_result_t::SGX_QL_QV_RESULT_UNSPECIFIED;
 
-    let quote_collateral = quote_collateral.map(PhantomCollateral::from);
+    let quote_collateral = quote_collateral.map(phantom_collateral).transpose()?;
     let p_quote_collateral = quote_collateral.as_deref().map_or(ptr::null(), |p| p);
     let p_qve_report_info = qve_report_info.map_or(ptr::null_mut(), |p| p);
     let p_supp_data_descriptor = supp_data_descriptor.map_or(ptr::null_mut(), |p| p);
@@ -545,7 +817,7 @@ pub unsafe fn tee_verify_quote(
     match unsafe {
         qvl_sys::tee_verify_quote(
             quote.as_ptr(),
-            quote.len() as u32,
+            quote_size,
             p_quote_collateral as _,
             expiration_check_date,
             &mut collateral_expiration_status,
@@ -558,5 +830,37 @@ pub unsafe fn tee_verify_quote(
             Ok((collateral_expiration_status, quote_verification_result))
         }
         error_code => Err(error_code),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn supplemental_size_requires_a_buffer() {
+        assert_eq!(
+            validate_supplemental_buffer(1, None),
+            Err(quote3_error_t::SGX_QL_ERROR_INVALID_PARAMETER)
+        );
+    }
+
+    #[test]
+    fn supplemental_size_cannot_exceed_buffer_capacity() {
+        let supplemental = sgx_ql_qv_supplemental_t::default();
+        let oversized = u32::try_from(mem::size_of::<sgx_ql_qv_supplemental_t>() + 1).unwrap();
+
+        assert_eq!(
+            validate_supplemental_buffer(oversized, Some(&supplemental)),
+            Err(quote3_error_t::SGX_QL_ERROR_INVALID_PARAMETER)
+        );
+    }
+
+    #[test]
+    fn quote_lengths_are_checked_before_ffi() {
+        assert_eq!(
+            checked_u32_len(usize::MAX),
+            Err(quote3_error_t::SGX_QL_ERROR_INVALID_PARAMETER)
+        );
     }
 }

@@ -32,8 +32,11 @@
 //! This is the Intel TDX Quote Logic Library for Rust.
 #![allow(non_camel_case_types)]
 
+use std::marker::PhantomData;
 use std::mem::MaybeUninit;
 use std::option::Option;
+use std::ptr::NonNull;
+use std::rc::Rc;
 pub use td_ql_logic_sys::sgx_quote_nonce_t;
 pub use td_ql_logic_sys::sgx_report_t;
 pub use td_ql_logic_sys::sgx_target_info_t;
@@ -50,6 +53,98 @@ type sgx_ql_set_logging_callback_t = unsafe extern "C" fn(
     logger: qpl_rs::tee_qpl_logging_callback,
     loglevel: qpl_rs::tee_qpl_log_level,
 ) -> qpl_rs::quote3_error_t;
+
+/// Owning handle for a native TEE attestation context.
+///
+/// The native context is released exactly once when this value is dropped.
+/// It is intentionally neither `Send` nor `Sync` because the native library's
+/// complete threading contract does not guarantee concurrent use.
+pub struct TeeAttContext {
+    raw: NonNull<tee_att_config_t>,
+    not_send_or_sync: PhantomData<Rc<()>>,
+}
+
+impl TeeAttContext {
+    /// Creates an owning TEE attestation context.
+    pub fn new(
+        att_key_id: Option<&tee_att_att_key_id_t>,
+        qe_path: Option<&str>,
+    ) -> Result<Self, tee_att_error_t> {
+        let raw = tee_att_create_context(att_key_id, qe_path)?;
+        let raw = NonNull::new(raw).ok_or(tee_att_error_t::TEE_ATT_ERROR_UNEXPECTED)?;
+        Ok(Self {
+            raw,
+            not_send_or_sync: PhantomData,
+        })
+    }
+
+    pub fn init_quote(
+        &mut self,
+        refresh_att_key: bool,
+    ) -> Result<(Vec<u8>, sgx_target_info_t), tee_att_error_t> {
+        unsafe { tee_att_init_quote(self.raw.as_ptr(), refresh_att_key) }
+    }
+
+    pub fn get_quote(&mut self, report: &[u8]) -> Result<Vec<u8>, tee_att_error_t> {
+        unsafe { tee_att_get_quote(self.raw.as_ptr(), report) }
+    }
+
+    pub fn key_id(&mut self) -> Result<tee_att_att_key_id_t, tee_att_error_t> {
+        unsafe { tee_att_get_keyid(self.raw.as_ptr()) }
+    }
+
+    pub fn platform_info(&mut self) -> Result<tee_platform_info_t, tee_att_error_t> {
+        unsafe { tee_att_get_platform_info(self.raw.as_ptr()) }
+    }
+
+    pub fn set_path(&mut self, ae_type: tee_att_ae_type_t, path: &str) -> tee_att_error_t {
+        unsafe { tee_att_set_path(self.raw.as_ptr(), ae_type, path) }
+    }
+
+    /// Registers the native process-wide logging callback.
+    ///
+    /// # Safety
+    ///
+    /// The callback must remain valid while native code can invoke it, must be
+    /// thread-safe and reentrant as required by the native library, and must
+    /// not unwind across the FFI boundary.
+    pub unsafe fn set_logging_callback(
+        &mut self,
+        callback: qpl_rs::tee_qpl_logging_callback,
+        loglevel: qpl_rs::tee_qpl_log_level,
+    ) -> tee_att_error_t {
+        tee_att_set_logging_callback(self.raw.as_ptr(), callback, loglevel)
+    }
+
+    /// Transfers ownership of the native context to the caller.
+    pub fn into_raw(self) -> *mut tee_att_config_t {
+        let raw = self.raw.as_ptr();
+        std::mem::forget(self);
+        raw
+    }
+
+    /// Adopts ownership of a native context.
+    ///
+    /// # Safety
+    ///
+    /// `raw` must be non-null, uniquely owned, returned by
+    /// `tee_att_create_context`, and not previously freed.
+    pub unsafe fn from_raw(raw: *mut tee_att_config_t) -> Result<Self, tee_att_error_t> {
+        let raw = NonNull::new(raw).ok_or(tee_att_error_t::TEE_ATT_ERROR_INVALID_PARAMETER)?;
+        Ok(Self {
+            raw,
+            not_send_or_sync: PhantomData,
+        })
+    }
+}
+
+impl Drop for TeeAttContext {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = tee_att_free_context(self.raw.as_ptr());
+        }
+    }
+}
 
 /// Creates a TEE attestation context.
 ///
@@ -85,25 +180,24 @@ pub fn tee_att_create_context(
         Some(p) => p as *const tee_att_att_key_id_t,
         None => std::ptr::null(),
     };
-    let mut c_string = std::ffi::CString::new("").unwrap();
-    let p_qe_path = match qe_path {
-        Some(path) => match std::ffi::CString::new(path) {
-            Ok(c_str) => {
-                c_string = c_str;
-                c_string.as_ptr() as *const i8
-            }
-            _ => return Err(tee_att_error_t::TEE_ATT_ERROR_INVALID_PARAMETER),
-        },
-        None => std::ptr::null(),
-    };
+    let qe_path = qe_path
+        .map(std::ffi::CString::new)
+        .transpose()
+        .map_err(|_| tee_att_error_t::TEE_ATT_ERROR_INVALID_PARAMETER)?;
+    let p_qe_path = qe_path
+        .as_ref()
+        .map_or(std::ptr::null(), |path| path.as_ptr());
     let mut p_config: *mut tee_att_config_t = std::ptr::null_mut();
     unsafe {
         let result =
             td_ql_logic_sys::tee_att_create_context(p_att_key_id, p_qe_path, &mut p_config);
         match result {
             tee_att_error_t::TEE_ATT_SUCCESS => {
-                assert!(!p_config.is_null());
-                Ok(p_config)
+                if p_config.is_null() {
+                    Err(tee_att_error_t::TEE_ATT_ERROR_UNEXPECTED)
+                } else {
+                    Ok(p_config)
+                }
             }
             _ => Err(result),
         }
@@ -287,9 +381,7 @@ pub unsafe fn tee_att_set_path(
     path: &str,
 ) -> tee_att_error_t {
     match std::ffi::CString::new(path) {
-        Ok(path) => {
-            td_ql_logic_sys::tee_att_set_path(context, ae_type, path.as_ptr() as *const i8)
-        }
+        Ok(path) => td_ql_logic_sys::tee_att_set_path(context, ae_type, path.as_ptr() as *const i8),
         _ => tee_att_error_t::TEE_ATT_ERROR_INVALID_PARAMETER,
     }
 }
@@ -350,15 +442,15 @@ mod tests {
 
     #[test]
     fn it_works() {
-        let result = tee_att_create_context(None, None);
-        let context = match result {
+        let result = TeeAttContext::new(None, None);
+        let mut context = match result {
             Ok(c) => {
-                println!("tee_att_create_context Success");
+                println!("TeeAttContext::new Success");
                 c
             }
-            Err(_e) => panic!("tee_att_create_context failed"),
+            Err(_e) => panic!("TeeAttContext::new failed"),
         };
-        let result = unsafe { tee_att_get_keyid(context) };
+        let result = context.key_id();
         let _key_id = match result {
             Ok(k) => {
                 println!("tee_att_get_keyid Success");
@@ -366,18 +458,18 @@ mod tests {
             }
             Err(_e) => panic!("tee_att_get_keyid failed"),
         };
-        let result = unsafe { tee_att_set_path(context, 0, "/lib64/libsgx_tdqe.signed.so.1") };
+        let result = context.set_path(0, "/lib64/libsgx_tdqe.signed.so.1");
         match result {
             tee_att_error_t::TEE_ATT_SUCCESS => println!("tee_att_set_path Success"),
             _ => println!("tee_att_set_path failed"),
         }
         let cb: tee_qpl_logging_callback = Some(my_logging_callback);
-        let result = unsafe { tee_att_set_logging_callback(context, cb, 1) };
+        let result = unsafe { context.set_logging_callback(cb, 1) };
         match result {
             tee_att_error_t::TEE_ATT_SUCCESS => println!("tee_att_set_logging_callback Success"),
             _ => println!("tee_att_set_logging_callback failed"),
         };
-        let result = unsafe { tee_att_init_quote(context, false) };
+        let result = context.init_quote(false);
         let (_pub_key, _qe_target_info) = match result {
             Ok((p, t)) => {
                 println!("tee_att_init_quote Success");
@@ -385,7 +477,7 @@ mod tests {
             }
             Err(_e) => panic!("tee_att_init_quote failed"),
         };
-        let result = unsafe { tee_att_get_platform_info(context) };
+        let result = context.platform_info();
         let _platform_info = match result {
             Ok(p) => {
                 println!("tee_att_get_platform_info Success");
@@ -400,7 +492,7 @@ mod tests {
         let mut file = File::open("tdreport_for_test.dat").unwrap();
         let mut buffer = Vec::new();
         file.read_to_end(&mut buffer).unwrap();
-        let result = unsafe { tee_att_get_quote(context, &buffer) };
+        let result = context.get_quote(&buffer);
         match result {
             Ok(_q) => {
                 println!("tee_att_get_quote Success");
@@ -409,7 +501,5 @@ mod tests {
                 println!("tee_att_get_quote should fail");
             }
         };
-
-        let _result = unsafe { tee_att_free_context(context) };
     }
 }

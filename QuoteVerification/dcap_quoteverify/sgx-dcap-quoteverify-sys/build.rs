@@ -65,6 +65,24 @@ fn main() {
         return;
     }
 
+    // Ordinary consumers use reviewed bindings shipped with the crate. This
+    // keeps Clang and the native development headers out of application builds.
+    // Maintainers opt into regeneration explicitly when preparing a release.
+    if !update_docsrs && !in_package {
+        println!("cargo:rustc-link-lib=sgx_dcap_quoteverify");
+        println!("cargo:rerun-if-changed=docsrs/prebuilt-bindings.rs");
+        println!("cargo:rerun-if-changed=docsrs/bindings-provenance.txt");
+        std::fs::copy(&prebuilt, out_path.join("bindings.rs")).expect(
+            "Packaged bindings are missing; maintainers must run \
+             `DCAP_QV_UPDATE_DOCSRS_BINDINGS=1 cargo build`",
+        );
+        let source = std::fs::read_to_string(&provenance_file)
+            .map(|s| s.trim().to_owned())
+            .unwrap_or_else(|_| "unknown".to_owned());
+        write_provenance(&out_path, &source);
+        return;
+    }
+
     // Tell cargo to tell rustc to link the system
     // sgx-dcap-quoteverify shared library.
     println!("cargo:rustc-link-lib=sgx_dcap_quoteverify");
@@ -217,8 +235,7 @@ fn write_provenance(out_path: &Path, source: &str) {
         out_path.join("provenance.rs"),
         format!(
             "/// Where the compiled FFI bindings came from. For an ordinary build this is\n\
-             /// always `\"local system headers\"`; a concrete DCAP dev package version only\n\
-             /// appears in the docs.rs documentation, which uses the prebuilt fallback.\n\
+             /// the DCAP development package used to generate the shipped bindings.\n\
              pub const DCAP_BINDINGS_PROVENANCE: &str = {source:?};\n"
         ),
     )
@@ -232,7 +249,11 @@ fn dcap_dev_package() -> String {
     let queries: [(&str, &[&str]); 2] = [
         (
             "dpkg-query",
-            &["-W", "-f=${Package} ${Version}", "libsgx-dcap-quote-verify-dev"],
+            &[
+                "-W",
+                "-f=${Package} ${Version}",
+                "libsgx-dcap-quote-verify-dev",
+            ],
         ),
         ("rpm", &["-q", "libsgx-dcap-quote-verify-devel"]),
     ];

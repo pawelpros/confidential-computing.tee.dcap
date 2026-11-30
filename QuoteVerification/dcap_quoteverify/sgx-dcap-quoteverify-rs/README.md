@@ -25,3 +25,21 @@ or your distro's SGX DCAP packages (e.g. `libsgx-dcap-quote-verify-dev` on Ubunt
 
 ## Sample Code
 A [sample code](https://github.com/intel/confidential-computing.tee.dcap/tree/main/SampleCode/RustQuoteVerificationSample) of how to use this crate to provide quote verification.
+
+For untrusted QVL verification, the high-level API owns the supplemental
+buffer and hides its native descriptor:
+
+```rust,no_run
+use intel_tee_quote_verification_rs::verify_quote;
+
+let quote = std::fs::read("quote.dat")?;
+let now = std::time::SystemTime::now()
+    .duration_since(std::time::UNIX_EPOCH)?
+    .as_secs() as i64;
+let report = verify_quote(&quote, None, now).expect("quote verification failed");
+
+println!("verification result: {:?}", report.verification_result());
+println!("collateral expired: {}", report.collateral_is_expired());
+
+# Ok::<(), Box<dyn std::error::Error>>(())
+```

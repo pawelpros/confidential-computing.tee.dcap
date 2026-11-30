@@ -2,6 +2,13 @@
 
 All notable changes to `intel-tee-quote-verification-sys` are documented here.
 
+## [Unreleased]
+
+### Changed
+- Use the reviewed packaged bindings for ordinary consumer builds, removing
+  the runtime requirement for Clang and installed development headers.
+- Keep bindgen generation as an explicit maintainer release operation.
+
 ## [0.3.1] - DCAP 1.27
 
 ### Fixed
