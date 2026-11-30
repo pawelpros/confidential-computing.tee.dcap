@@ -40,6 +40,8 @@
 // existing API documentation.
 #![allow(clippy::doc_lazy_continuation)]
 
+mod error;
+
 use std::ffi::CString;
 use std::marker::PhantomData;
 use std::mem;
@@ -47,6 +49,7 @@ use std::ops::Deref;
 use std::os::raw::c_char;
 use std::ptr::{self, NonNull};
 use std::slice;
+use std::sync::OnceLock;
 
 use intel_tee_quote_verification_sys as qvl_sys;
 use qvl_sys::sgx_ql_qve_collateral_t;
@@ -194,6 +197,119 @@ impl<'a> Deref for PhantomCollateral<'a> {
     fn deref(&self) -> &Self::Target {
         &self.inner
     }
+}
+
+/// Process-wide QvE loading policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum EnclaveLoadPolicy {
+    Persistent,
+    Ephemeral,
+    EphemeralQveMultiThread,
+    PersistentQveMultiThread,
+}
+
+impl EnclaveLoadPolicy {
+    fn as_raw(self) -> sgx_ql_request_policy_t {
+        match self {
+            Self::Persistent => sgx_ql_request_policy_t::SGX_QL_PERSISTENT,
+            Self::Ephemeral => sgx_ql_request_policy_t::SGX_QL_EPHEMERAL,
+            Self::EphemeralQveMultiThread => {
+                sgx_ql_request_policy_t::SGX_QL_EPHEMERAL_QVE_MULTI_THREAD
+            }
+            Self::PersistentQveMultiThread => {
+                sgx_ql_request_policy_t::SGX_QL_PERSISTENT_QVE_MULTI_THREAD
+            }
+        }
+    }
+}
+
+/// Error returned while initializing the process-wide QvE loading policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EnclaveLoadPolicyError {
+    Native(QuoteVerificationError),
+    AlreadyConfigured {
+        configured: EnclaveLoadPolicy,
+        requested: EnclaveLoadPolicy,
+    },
+}
+
+impl std::fmt::Display for EnclaveLoadPolicyError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Native(error) => write!(formatter, "{error}"),
+            Self::AlreadyConfigured {
+                configured,
+                requested,
+            } => write!(
+                formatter,
+                "QvE loading policy is already configured as {configured:?}; \
+                 cannot change it to {requested:?}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for EnclaveLoadPolicyError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Native(error) => Some(error),
+            Self::AlreadyConfigured { .. } => None,
+        }
+    }
+}
+
+static ENCLAVE_LOAD_POLICY: OnceLock<Result<EnclaveLoadPolicy, QuoteVerificationError>> =
+    OnceLock::new();
+
+fn initialize_enclave_load_policy_with<F>(
+    state: &OnceLock<Result<EnclaveLoadPolicy, QuoteVerificationError>>,
+    requested: EnclaveLoadPolicy,
+    initialize: F,
+) -> Result<(), EnclaveLoadPolicyError>
+where
+    F: FnOnce(EnclaveLoadPolicy) -> Result<(), QuoteVerificationError>,
+{
+    match *state.get_or_init(|| initialize(requested).map(|()| requested)) {
+        Ok(configured) if configured == requested => Ok(()),
+        Ok(configured) => Err(EnclaveLoadPolicyError::AlreadyConfigured {
+            configured,
+            requested,
+        }),
+        Err(error) => Err(EnclaveLoadPolicyError::Native(error)),
+    }
+}
+
+/// Initializes the process-wide QvE loading policy exactly once.
+///
+/// The first call invokes the native library and caches its result. Concurrent
+/// and later calls requesting the same policy receive that cached result
+/// without calling the native setter again. A later request for a different
+/// policy returns [`EnclaveLoadPolicyError::AlreadyConfigured`].
+///
+/// Native initialization failures are also cached because the native setter is
+/// a one-time process-wide operation.
+///
+/// # Example
+///
+/// ```
+/// use intel_tee_quote_verification_rs::{
+///     initialize_enclave_load_policy, EnclaveLoadPolicy,
+/// };
+///
+/// initialize_enclave_load_policy(EnclaveLoadPolicy::PersistentQveMultiThread)?;
+///
+/// # Ok::<(), intel_tee_quote_verification_rs::EnclaveLoadPolicyError>(())
+/// ```
+pub fn initialize_enclave_load_policy(
+    policy: EnclaveLoadPolicy,
+) -> Result<(), EnclaveLoadPolicyError> {
+    initialize_enclave_load_policy_with(&ENCLAVE_LOAD_POLICY, policy, |policy| {
+        match sgx_qv_set_enclave_load_policy(policy.as_raw()) {
+            quote3_error_t::SGX_QL_SUCCESS => Ok(()),
+            error => Err(error.into()),
+        }
+    })
 }
 
 /// When the Quoting Verification Library is linked to a process, it needs to know the proper enclave loading policy.
@@ -621,8 +737,14 @@ impl From<sgx_ql_qv_result_t> for VerificationStatus {
 pub struct QuoteVerificationError(quote3_error_t);
 
 impl QuoteVerificationError {
+    /// Numeric DCAP error code returned by the native library.
     pub fn code(self) -> u32 {
         self.0 .0
+    }
+
+    /// Human-readable DCAP error including its numeric code.
+    pub fn description(self) -> String {
+        error::describe_error(self.0)
     }
 
     /// Access the native error code for advanced interoperability.
@@ -635,8 +757,8 @@ impl std::fmt::Display for QuoteVerificationError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             formatter,
-            "quote verification failed with error code {:#06x}",
-            self.code()
+            "quote verification failed: {}",
+            self.description()
         )
     }
 }
@@ -836,6 +958,7 @@ pub unsafe fn tee_verify_quote(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]
     fn supplemental_size_requires_a_buffer() {
@@ -861,6 +984,91 @@ mod tests {
         assert_eq!(
             checked_u32_len(usize::MAX),
             Err(quote3_error_t::SGX_QL_ERROR_INVALID_PARAMETER)
+        );
+    }
+
+    #[test]
+    fn enclave_load_policy_is_initialized_once() {
+        let state = OnceLock::new();
+        let calls = AtomicUsize::new(0);
+
+        for _ in 0..2 {
+            assert_eq!(
+                initialize_enclave_load_policy_with(
+                    &state,
+                    EnclaveLoadPolicy::PersistentQveMultiThread,
+                    |_| {
+                        calls.fetch_add(1, Ordering::Relaxed);
+                        Ok(())
+                    },
+                ),
+                Ok(())
+            );
+        }
+
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn enclave_load_policy_rejects_a_different_later_policy() {
+        let state = OnceLock::new();
+        initialize_enclave_load_policy_with(&state, EnclaveLoadPolicy::Persistent, |_| Ok(()))
+            .unwrap();
+
+        assert_eq!(
+            initialize_enclave_load_policy_with(&state, EnclaveLoadPolicy::Ephemeral, |_| panic!(
+                "native setter must not be called again"
+            ),),
+            Err(EnclaveLoadPolicyError::AlreadyConfigured {
+                configured: EnclaveLoadPolicy::Persistent,
+                requested: EnclaveLoadPolicy::Ephemeral,
+            })
+        );
+    }
+
+    #[test]
+    fn enclave_load_policy_caches_native_failure() {
+        let state = OnceLock::new();
+        let calls = AtomicUsize::new(0);
+
+        for _ in 0..2 {
+            assert_eq!(
+                initialize_enclave_load_policy_with(
+                    &state,
+                    EnclaveLoadPolicy::PersistentQveMultiThread,
+                    |_| {
+                        calls.fetch_add(1, Ordering::Relaxed);
+                        Err(quote3_error_t::SGX_QL_ERROR_UNEXPECTED.into())
+                    },
+                ),
+                Err(EnclaveLoadPolicyError::Native(
+                    quote3_error_t::SGX_QL_ERROR_UNEXPECTED.into()
+                ))
+            );
+        }
+
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn quote_verification_error_decodes_known_native_code() {
+        let error = QuoteVerificationError::from(quote3_error_t::SGX_QL_ERROR_INVALID_PARAMETER);
+
+        assert_eq!(error.code(), 0xe002);
+        assert_eq!(
+            error.to_string(),
+            "quote verification failed: 0xe002 - The platform quote provider library rejected the input."
+        );
+    }
+
+    #[test]
+    fn quote_verification_error_preserves_unknown_native_code() {
+        let error = QuoteVerificationError::from(quote3_error_t(0xffff));
+
+        assert_eq!(error.code(), 0xffff);
+        assert_eq!(
+            error.to_string(),
+            "quote verification failed: 0xffff - Unrecognized DCAP error code."
         );
     }
 }

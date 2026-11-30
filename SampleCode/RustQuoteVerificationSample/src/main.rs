@@ -158,14 +158,9 @@ fn ecdsa_quote_verification(quote: &[u8], use_qve: bool) {
 
             // call DCAP quote verify library to set QvE loading policy
             //
-            match sgx_qv_set_enclave_load_policy(sgx_ql_request_policy_t::SGX_QL_DEFAULT) {
-                quote3_error_t::SGX_QL_SUCCESS => {
-                    println!("\tInfo: sgx_qv_set_enclave_load_policy successfully returned.")
-                }
-                err => println!(
-                    "\tError: sgx_qv_set_enclave_load_policy failed: {:#04x}",
-                    err.0
-                ),
+            match initialize_enclave_load_policy(EnclaveLoadPolicy::Persistent) {
+                Ok(()) => println!("\tInfo: QvE loading policy successfully initialized."),
+                Err(err) => println!("\tError: QvE loading policy initialization failed: {err}"),
             }
 
             // call DCAP quote verify library to get supplemental latest version and data size

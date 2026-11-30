@@ -7,6 +7,8 @@ All notable changes to `intel-tee-quote-verification-rs` are documented here.
 ### Added
 - Add `verify_quote`, `VerificationReport`, and `SupplementalData` as a safe high-level QVL API that owns supplemental
   storage and hides the native descriptor.
+- Add `initialize_enclave_load_policy`, which initializes the process-wide QvE loading policy once and consistently
+  returns the cached result to every caller.
 
 ### Changed
 - Validate all Rust buffer lengths before converting them to native `u32` lengths.
